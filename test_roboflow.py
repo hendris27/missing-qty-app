@@ -19,7 +19,7 @@ MODEL_DIRECTORY = Path(__file__).resolve().parent
 MODEL_CONFIG = [
     ("Model 1", "best.pt", 40),
     ("A8560/6732", "A85606732.pt", 36),
-    ("Model 3", "best2.pt", 40),
+    ("A0889-568-01", "A0889-568-01.pt", 28),
     ("Model 4", "best3.pt", 40),
     ("Model 5", "best4.pt", 40),
     ("Model 6", "best5.pt", 40),
@@ -39,6 +39,10 @@ MODEL_PATH = (
 INFERENCE_INTERVAL_SECONDS = 0.25
 TRAY_REMOVAL_CONFIRM_SECONDS = 1.0
 COUNT_RESUME_STABLE_SECONDS = 1.0
+DETECTION_CONFIRM_FRAMES = 3
+DETECTION_MAX_MISSED_FRAMES = 2
+TRACK_MATCH_IOU_THRESHOLD = 0.25
+ROTATED_DETECTION_IOU_THRESHOLD = 0.55
 MOTION_PIXEL_DIFF_THRESHOLD = 20
 MOTION_RATIO_THRESHOLD = 0.02
 current_qty = 0
@@ -88,9 +92,194 @@ def send_mci_command(command):
     return True
 
 
+def detections_from_result(result, frame_shape, rotate_back=False):
+    detections = []
+    if result.boxes is None:
+        return detections
+
+    frame_height, frame_width = frame_shape[:2]
+    polygons = result.masks.xy if result.masks is not None else []
+    for index, box in enumerate(result.boxes):
+        center_x, center_y, box_width, box_height = box.xywh[0].tolist()
+        polygon = polygons[index].tolist() if index < len(polygons) else []
+        if rotate_back:
+            center_x = frame_width - center_x
+            center_y = frame_height - center_y
+            polygon = [
+                [frame_width - 1 - x, frame_height - 1 - y]
+                for x, y in polygon
+            ]
+        detections.append(
+            {
+                "x": center_x,
+                "y": center_y,
+                "width": box_width,
+                "height": box_height,
+                "polygon": polygon,
+                "confidence": float(box.conf[0]),
+                "view": "rotated" if rotate_back else "normal",
+            }
+        )
+    return detections
+
+
+def detection_iou(first, second):
+    first_left = first["x"] - first["width"] / 2
+    first_top = first["y"] - first["height"] / 2
+    first_right = first["x"] + first["width"] / 2
+    first_bottom = first["y"] + first["height"] / 2
+    second_left = second["x"] - second["width"] / 2
+    second_top = second["y"] - second["height"] / 2
+    second_right = second["x"] + second["width"] / 2
+    second_bottom = second["y"] + second["height"] / 2
+
+    intersection_width = max(
+        0.0,
+        min(first_right, second_right) - max(first_left, second_left),
+    )
+    intersection_height = max(
+        0.0,
+        min(first_bottom, second_bottom) - max(first_top, second_top),
+    )
+    intersection = intersection_width * intersection_height
+    union = (
+        first["width"] * first["height"]
+        + second["width"] * second["height"]
+        - intersection
+    )
+    return intersection / union if union > 0 else 0.0
+
+
+def merge_rotated_detections(detections):
+    merged = []
+    for detection in sorted(
+        detections,
+        key=lambda item: item["confidence"],
+        reverse=True,
+    ):
+        is_duplicate = False
+        for existing in merged:
+            overlap = detection_iou(detection, existing)
+            if overlap >= ROTATED_DETECTION_IOU_THRESHOLD:
+                is_duplicate = True
+                break
+            if detection["view"] == existing["view"]:
+                continue
+
+            width_ratio = min(
+                detection["width"],
+                existing["width"],
+            ) / max(detection["width"], existing["width"])
+            height_ratio = min(
+                detection["height"],
+                existing["height"],
+            ) / max(detection["height"], existing["height"])
+            center_distance = np.hypot(
+                detection["x"] - existing["x"],
+                detection["y"] - existing["y"],
+            )
+            matching_radius = 0.35 * min(
+                detection["width"],
+                detection["height"],
+                existing["width"],
+                existing["height"],
+            )
+            if (
+                width_ratio >= 0.6
+                and height_ratio >= 0.6
+                and center_distance <= matching_radius
+            ):
+                is_duplicate = True
+                break
+
+        if is_duplicate:
+            continue
+        merged.append(detection)
+    return merged
+
+
+def smooth_detection(previous, current):
+    alpha = 0.65
+    smoothed = current.copy()
+    for key in ("x", "y", "width", "height"):
+        smoothed[key] = previous[key] * (1 - alpha) + current[key] * alpha
+    return smoothed
+
+
+def update_detection_tracks(tracks, detections, next_track_id):
+    matched_track_ids = set()
+    for detection in sorted(
+        detections,
+        key=lambda item: item["confidence"],
+        reverse=True,
+    ):
+        best_track = None
+        best_iou = TRACK_MATCH_IOU_THRESHOLD
+        for track in tracks:
+            if track["id"] in matched_track_ids:
+                continue
+            overlap = detection_iou(detection, track["detection"])
+            if overlap >= best_iou:
+                best_track = track
+                best_iou = overlap
+
+        if best_track is None:
+            tracks.append(
+                {
+                    "id": next_track_id,
+                    "detection": detection,
+                    "hits": 1,
+                    "misses": 0,
+                    "confirmed": False,
+                }
+            )
+            matched_track_ids.add(next_track_id)
+            next_track_id += 1
+            continue
+
+        was_missed = best_track["misses"] > 0
+        best_track["hits"] = (
+            1 if was_missed else best_track["hits"] + 1
+        )
+        if best_track["confirmed"]:
+            best_track["detection"] = smooth_detection(
+                best_track["detection"],
+                detection,
+            )
+        else:
+            best_track["detection"] = detection
+            best_track["confirmed"] = (
+                best_track["hits"] >= DETECTION_CONFIRM_FRAMES
+            )
+        best_track["misses"] = 0
+        matched_track_ids.add(best_track["id"])
+
+    retained_tracks = []
+    for track in tracks:
+        if track["id"] not in matched_track_ids:
+            track["misses"] += 1
+        if (
+            track["confirmed"]
+            and track["misses"] <= DETECTION_MAX_MISSED_FRAMES
+        ):
+            retained_tracks.append(track)
+        elif not track["confirmed"] and track["misses"] == 0:
+            retained_tracks.append(track)
+
+    confirmed_detections = [
+        track["detection"]
+        for track in retained_tracks
+        if track["confirmed"]
+    ]
+    return retained_tracks, next_track_id, confirmed_detections
+
+
 def inference_worker():
     global current_qty, current_detections
     global tray_removal_started_at, tray_removal_alerted
+    tracker_generation = None
+    tracks = []
+    next_track_id = 0
     while not stop_event.is_set():
         try:
             frame, generation = inference_queue.get(timeout=0.1)
@@ -100,26 +289,44 @@ def inference_worker():
         try:
             with model_lock:
                 active_model = model
+                active_model_number = selected_model_number
                 if active_model is None:
                     continue
                 result = active_model(frame, verbose=False)[0]
-            detections = []
-            if result.boxes is not None:
-                for box in result.boxes:
-                    center_x, center_y, box_width, box_height = (
-                        box.xywh[0].tolist()
+            detections = detections_from_result(result, frame.shape)
+            stabilize_detections = (
+                active_model_number is not None
+                and MODEL_CONFIG[active_model_number - 1][1]
+                == "A0889-568-01.pt"
+            )
+            if stabilize_detections:
+                rotated_frame = cv2.rotate(frame, cv2.ROTATE_180)
+                rotated_result = active_model(
+                    rotated_frame,
+                    verbose=False,
+                )[0]
+                detections.extend(
+                    detections_from_result(
+                        rotated_result,
+                        frame.shape,
+                        rotate_back=True,
                     )
-                    detections.append(
-                        {
-                            "x": center_x,
-                            "y": center_y,
-                            "width": box_width,
-                            "height": box_height,
-                        }
-                    )
+                )
+                detections = merge_rotated_detections(detections)
+
             with state_lock:
                 if not counting_enabled or generation != counting_generation:
                     continue
+                if stabilize_detections:
+                    if generation != tracker_generation:
+                        tracks = []
+                        next_track_id = 0
+                        tracker_generation = generation
+                    tracks, next_track_id, detections = update_detection_tracks(
+                        tracks,
+                        detections,
+                        next_track_id,
+                    )
                 if detections:
                     tray_removal_started_at = None
                     tray_removal_alerted = False
@@ -174,9 +381,7 @@ def require_tray_removal_password():
     dialog.update_idletasks()
     window_width = dialog.winfo_width()
     window_height = dialog.winfo_height()
-    position_x = (dialog.winfo_screenwidth() - window_width) // 2
-    position_y = (dialog.winfo_screenheight() - window_height) // 2
-    dialog.geometry(f"+{position_x}+{position_y}")
+    center_dialog_on_app_monitor(dialog, window_width, window_height)
     dialog.deiconify()
     dialog.update()
     dialog.lift()
@@ -221,9 +426,7 @@ def require_model_change_password():
     dialog.update_idletasks()
     window_width = dialog.winfo_width()
     window_height = dialog.winfo_height()
-    position_x = (dialog.winfo_screenwidth() - window_width) // 2
-    position_y = (dialog.winfo_screenheight() - window_height) // 2
-    dialog.geometry(f"+{position_x}+{position_y}")
+    center_dialog_on_app_monitor(dialog, window_width, window_height)
     dialog.deiconify()
     dialog.update()
     dialog.lift()
@@ -431,6 +634,64 @@ def draw_refresh_icon(image, center, radius, color, thickness):
         cv2.fillPoly(image, [arrow_points], color, cv2.LINE_AA)
 
 
+def draw_inset_segmentation_outline(
+    image,
+    polygon,
+    color,
+    thickness,
+    instance_map,
+    instance_id,
+):
+    points = np.asarray(polygon, dtype=np.int32).reshape((-1, 1, 2))
+    if len(points) < 3:
+        return False
+
+    image_height, image_width = image.shape[:2]
+    mask = np.zeros((image_height, image_width), dtype=np.uint8)
+    cv2.fillPoly(mask, [points], 255)
+    polygon_width = int(points[:, 0, 0].max() - points[:, 0, 0].min())
+    polygon_height = int(points[:, 0, 1].max() - points[:, 0, 1].min())
+    inset_radius = max(
+        4,
+        min(8, round(min(polygon_width, polygon_height) * 0.08)),
+    )
+    kernel_size = inset_radius * 2 + 1
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE,
+        (kernel_size, kernel_size),
+    )
+    inset_mask = cv2.erode(mask, kernel, iterations=1)
+    contours, _ = cv2.findContours(
+        inset_mask,
+        cv2.RETR_EXTERNAL,
+        cv2.CHAIN_APPROX_SIMPLE,
+    )
+    if not contours:
+        return False
+
+    outline_mask = np.zeros_like(mask)
+    cv2.drawContours(
+        outline_mask,
+        contours,
+        -1,
+        255,
+        max(1, thickness - 1),
+        cv2.LINE_AA,
+    )
+    outline_mask[
+        (instance_map != 0) & (instance_map != instance_id)
+    ] = 0
+    alpha = outline_mask.astype(np.float32) / 255.0
+    if not np.any(alpha):
+        return True
+    for channel, color_value in enumerate(color):
+        image[:, :, channel] = (
+            image[:, :, channel] * (1.0 - alpha)
+            + color_value * alpha
+        ).astype(np.uint8)
+    return True
+
+
 def draw_pcb_tray_icon(image, center, size, color, thickness=3):
     center_x, center_y = center
     half_width = round(size * 0.42)
@@ -588,6 +849,13 @@ else:
     screen_width = monitor_right - monitor_left
     screen_height = monitor_bottom - monitor_top
     use_secondary_monitor = not is_primary
+
+
+def center_dialog_on_app_monitor(dialog, dialog_width, dialog_height):
+    position_x = monitor_left + (screen_width - dialog_width) // 2
+    position_y = monitor_top + (screen_height - dialog_height) // 2
+    dialog.geometry(f"+{position_x}+{position_y}")
+
 
 if use_secondary_monitor:
     print(
@@ -939,7 +1207,37 @@ try:
                 ng_alert_is_playing = False
 
         annotated_frame = camera_frame.copy()
-        for detection in detections_for_display:
+        segmentation_instance_map = np.zeros(
+            (frame_height, frame_width),
+            dtype=np.int32,
+        )
+        for detection_index, detection in enumerate(detections_for_display):
+            polygon = detection.get("polygon")
+            if polygon:
+                polygon_points = np.asarray(
+                    polygon,
+                    dtype=np.int32,
+                ).reshape((-1, 1, 2))
+                if len(polygon_points) >= 3:
+                    cv2.fillPoly(
+                        segmentation_instance_map,
+                        [polygon_points],
+                        detection_index + 1,
+                    )
+
+        for detection_index, detection in enumerate(detections_for_display):
+            polygon = detection.get("polygon")
+            if polygon:
+                if draw_inset_segmentation_outline(
+                    annotated_frame,
+                    polygon,
+                    (60, 220, 90),
+                    2,
+                    segmentation_instance_map,
+                    detection_index + 1,
+                ):
+                    continue
+
             center_x = float(detection["x"])
             center_y = float(detection["y"])
             box_width = float(detection["width"])
