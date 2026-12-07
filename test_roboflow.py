@@ -945,7 +945,7 @@ camera_horizontal_expand = min(
     max(1, round(screen_width * 0.01)),
     max(1, camera_padding),
 )
-camera_right = round(screen_width * 0.40)
+camera_right = round(screen_width * 0.47)
 alert_path = Path(__file__).resolve().parent / "ok-alert.mp3"
 alert_alias = "tray_qty_ok_alert"
 alert_is_open = False
